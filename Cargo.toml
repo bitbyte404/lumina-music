@@ -3,6 +3,14 @@ name = "lumina-gpui"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "lumina_gpui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lumina-gpui"
+path = "src/main.rs"
+
 [build-dependencies]
 tauri-winres = "0.3"
 
@@ -24,9 +32,12 @@ base64 = "0.22"
 ureq = { version = "2", features = ["json"] }
 hex = "0.4"
 
-# Fast incremental dev builds (less PDB disk I/O)
+# Fast incremental dev builds (keep line-number backtraces for our crate, skip heavy PDBs for 3rd-party deps)
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 # ThinLTO gives ~4-5x faster release builds than full LTO with nearly identical size/speed
 [profile.release]

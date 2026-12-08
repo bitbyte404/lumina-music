@@ -1,0 +1,84 @@
+name: Build & Release (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag name (leave empty to build artifact only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run offline unit tests
+        run: cargo test --test online_meta_tests test_traditional_to_simplified_chinese
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release assets
+        id: pkg
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            "${{ inputs.tag }}"
+          } else {
+            "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exeName = "lumina-gpui-$tag-windows-x64.exe"
+          $zipName = "lumina-gpui-$tag-windows-x64.zip"
+
+          Copy-Item "target\release\lumina-gpui.exe" "dist\$exeName"
+          Compress-Archive -Path "dist\$exeName" -DestinationPath "dist\$zipName" -Force
+
+          $hashes = @()
+          foreach ($f in @($exeName, $zipName)) {
+            $h = (Get-FileHash "dist\$f" -Algorithm SHA256).Hash.ToLower()
+            $hashes += "$h  $f"
+          }
+          $hashes | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumina-gpui-windows-x64-${{ steps.pkg.outputs.tag }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: Lumina Music ${{ steps.pkg.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/*.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
