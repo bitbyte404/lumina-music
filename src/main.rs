@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod core;
+use lumina_gpui::core;
 mod ui;
 
 use std::path::PathBuf;
