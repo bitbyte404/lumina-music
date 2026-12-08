@@ -4213,6 +4213,7 @@ dependencies = [
  "hex",
  "image",
  "lofty",
+ "raw-window-handle",
  "rfd",
  "rodio",
  "rusqlite",

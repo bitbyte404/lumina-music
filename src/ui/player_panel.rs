@@ -1,5 +1,7 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
@@ -8,7 +10,7 @@ use gpui_kit::*;
 use crate::ui::{format_time, parse_hex_color, svg_icons, with_alpha, MusicAppView, RepeatMode};
 
 impl MusicAppView {
-    fn active_lyric_index(&self) -> Option<usize> {
+    pub(crate) fn active_lyric_index(&self) -> Option<usize> {
         let l = self.lyrics.as_ref()?;
         if !l.synced || l.lines.is_empty() {
             return None;
@@ -24,7 +26,80 @@ impl MusicAppView {
         idx
     }
 
-    pub(crate) fn render_immersive_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn scroll_handle_to_center(handle: &ScrollHandle, ix: usize) -> Option<Pixels> {
+        let viewport = handle.bounds();
+        if let Some(item_bounds) = handle.bounds_for_item(ix) {
+            // In GPUI, `bounds_for_item` returns unscrolled layout bounds (before scroll offset).
+            let item_top_in_content = item_bounds.origin.y - viewport.origin.y;
+            let max_y = handle.max_offset().y.max(px(0.0));
+            let desired_y = (-(item_top_in_content - viewport.size.height * 0.38))
+                .clamp(-max_y, px(0.0));
+            handle.set_offset(point(px(0.0), desired_y));
+            Some(desired_y)
+        } else {
+            handle.scroll_to_item(ix);
+            None
+        }
+    }
+
+    /// Auto-scroll to the active lyric line; if the user manually scrolled,
+    /// pause for 3 seconds after scrolling stops and then snap back to the playing line.
+    pub(crate) fn sync_lyric_scroll(&mut self) -> bool {
+        let Some(active_idx) = self.active_lyric_index() else {
+            return false;
+        };
+
+        if self.last_lyric_scroll_immersive != self.immersive_mode {
+            self.last_lyric_scroll_immersive = self.immersive_mode;
+            self.last_scrolled_lyric_idx = None;
+            self.last_observed_lyric_offset = None;
+            self.last_lyric_scroll_at = None;
+        }
+
+        let handle = if self.immersive_mode {
+            &self.immersive_lyrics_scroll
+        } else if self.show_inspector {
+            &self.lyrics_scroll
+        } else {
+            return false;
+        };
+
+        // Detect manual scroll via actual ScrollHandle offset drift (works even when wheel events
+        // are consumed by overflow_y_scroll or triggered via touchpad/scrollbar).
+        let current_y = handle.offset().y;
+        if let Some(prev_y) = self.last_observed_lyric_offset {
+            if (current_y - prev_y).abs() > px(2.0) {
+                self.last_observed_lyric_offset = Some(current_y);
+                self.last_lyric_scroll_at = Some(Instant::now());
+                return false;
+            }
+        } else {
+            self.last_observed_lyric_offset = Some(current_y);
+        }
+
+        let mut resumed_from_manual = false;
+        if let Some(scrolled_at) = self.last_lyric_scroll_at {
+            if scrolled_at.elapsed() < Duration::from_secs(3) {
+                return false;
+            }
+            self.last_lyric_scroll_at = None;
+            resumed_from_manual = true;
+        }
+
+        if resumed_from_manual || self.last_scrolled_lyric_idx != Some(active_idx) {
+            self.last_scrolled_lyric_idx = Some(active_idx);
+            let target_y = Self::scroll_handle_to_center(handle, active_idx);
+            self.last_observed_lyric_offset = target_y.or_else(|| Some(handle.offset().y));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn render_immersive_detail(
+        &self,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let Some(ref track) = self.current_track else {
             return div().flex_1();
         };
@@ -33,6 +108,22 @@ impl MusicAppView {
         let secondary = parse_hex_color(&track.palette[1], 0x6366f1);
         let tid = track.id;
         let is_fav = track.is_favorite;
+
+        // Responsive sizing for large/wide displays (e.g. 2K / 4K monitors)
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let vp_boost = (vw / 1360.0).clamp(1.0, 1.55);
+        let cover_dim = px((vh * 0.48)
+            .min(vw * 0.30)
+            .clamp(300.0 * self.ui_scale, 560.0 * self.ui_scale));
+        let split_gap = px((vw * 0.065).clamp(48.0 * self.ui_scale, 120.0 * self.ui_scale));
+        let lyrics_max_w = px((vw * 0.46).clamp(520.0 * self.ui_scale, 1020.0 * self.ui_scale));
+        let active_font = self.spx(28.0 * vp_boost);
+        let inactive_font = self.spx(20.0 * vp_boost);
+        let lyric_gap = self.spx(18.0 * vp_boost);
+        let lyric_pad_y = px((vh * 0.24).clamp(64.0, 260.0));
+        let title_font = self.spx(22.0 * vp_boost);
+        let sub_font = self.spx(14.5 * vp_boost);
 
         let spec = match (track.sample_rate, track.bit_depth) {
             (Some(sr), Some(bd)) => {
@@ -74,15 +165,36 @@ impl MusicAppView {
                     )
                     .child(
                         div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgba(0xffffff10))
-                            .border_1()
-                            .border_color(rgba(0xffffff1a))
-                            .text_xs()
-                            .text_color(rgba(0xffffffb8))
-                            .child(spec),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("detail-online-match")
+                                    .small()
+                                    .ghost()
+                                    .disabled(self.is_matching_online)
+                                    .icon(svg_icons::search())
+                                    .label(if self.is_matching_online {
+                                        "匹配中…"
+                                    } else {
+                                        "在线匹配"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_online_for_current(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgba(0xffffff10))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff1a))
+                                    .text_xs()
+                                    .text_color(rgba(0xffffffb8))
+                                    .child(spec),
+                            ),
                     ),
             )
             // Split body: large cover on left + generous synced lyrics on right
@@ -93,19 +205,19 @@ impl MusicAppView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap_12()
-                    .px_6()
+                    .gap(split_gap)
+                    .px_10()
                     // Left: Cover + title + artist + favorite
                     .child(
                         div()
-                            .w(px(340.0))
+                            .w(cover_dim)
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap_5()
                             .child(
                                 div()
-                                    .size(px(340.0))
+                                    .size(cover_dim)
                                     .rounded_2xl()
                                     .overflow_hidden()
                                     .bg(rgba(0x141418cc))
@@ -123,7 +235,7 @@ impl MusicAppView {
                                         ),
                                         None => d.child(
                                             svg_icons::disc()
-                                                .size(px(72.0))
+                                                .size(self.spx(72.0 * vp_boost))
                                                 .text_color(rgba(0xffffff38)),
                                         ),
                                     }),
@@ -140,10 +252,10 @@ impl MusicAppView {
                                             .min_w_0()
                                             .flex()
                                             .flex_col()
-                                            .gap_1()
+                                            .gap_1p5()
                                             .child(
                                                 div()
-                                                    .text_xl()
+                                                    .text_size(title_font)
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(rgb(0xffffff))
                                                     .truncate()
@@ -151,7 +263,7 @@ impl MusicAppView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_size(sub_font)
                                                     .text_color(rgba(0xffffff99))
                                                     .truncate()
                                                     .child(format!(
@@ -185,14 +297,18 @@ impl MusicAppView {
                     .child(
                         div()
                             .id("immersive-lyrics-scroll")
+                            .track_scroll(&self.immersive_lyrics_scroll)
+                            .on_scroll(cx.listener(|this, _, _, _| {
+                                this.last_lyric_scroll_at = Some(Instant::now());
+                            }))
                             .flex_1()
-                            .max_w(px(520.0))
+                            .max_w(lyrics_max_w)
                             .h_full()
                             .overflow_y_scroll()
-                            .py_8()
+                            .py(lyric_pad_y)
                             .flex()
                             .flex_col()
-                            .gap_4()
+                            .gap(lyric_gap)
                             .map(|d| match &self.lyrics {
                                 Some(l) if !l.lines.is_empty() => {
                                     let synced = l.synced;
@@ -206,19 +322,24 @@ impl MusicAppView {
                                                     move |this, _, _, cx| {
                                                         let _ = this.audio.seek(ts);
                                                         this.position_secs = ts;
+                                                        this.last_lyric_scroll_at = None;
+                                                        this.last_scrolled_lyric_idx = None;
                                                         cx.notify();
                                                     },
                                                 ))
                                             })
                                             .when(is_active, |el| {
-                                                el.text_xl()
+                                                el.text_size(active_font)
+                                                    .line_height(relative(1.32))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(rgb(0xffffff))
                                             })
                                             .when(!is_active, |el| {
-                                                el.text_base()
-                                                    .text_color(rgba(0xffffff55))
-                                                    .hover(|s| s.text_color(rgba(0xffffffa0)))
+                                                el.text_size(inactive_font)
+                                                    .line_height(relative(1.42))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgba(0xffffff52))
+                                                    .hover(|s| s.text_color(rgba(0xffffffb8)))
                                             })
                                             .child(line.text.clone())
                                     }))
@@ -229,7 +350,7 @@ impl MusicAppView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_base()
+                                        .text_size(inactive_font)
                                         .text_color(rgba(0xffffff55))
                                         .child("纯音乐或暂无本地 .lrc / 内嵌歌词"),
                                 ),
@@ -241,7 +362,7 @@ impl MusicAppView {
     pub(crate) fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(ref track) = self.current_track else {
             return div()
-                .w(px(284.0))
+                .w(self.spx(284.0))
                 .h_full()
                 .flex_shrink_0()
                 .flex()
@@ -255,7 +376,7 @@ impl MusicAppView {
                 .border_color(rgba(0xffffff14))
                 .text_xs()
                 .text_color(rgba(0xffffff48))
-                .child(svg_icons::disc().size(px(32.0)).text_color(rgba(0xffffff2e)))
+                .child(svg_icons::disc().size(self.spx(32.0)).text_color(rgba(0xffffff2e)))
                 .child("未选择曲目");
         };
 
@@ -269,7 +390,7 @@ impl MusicAppView {
         };
 
         div()
-            .w(px(284.0))
+            .w(self.spx(284.0))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -283,7 +404,7 @@ impl MusicAppView {
             .child(
                 div()
                     .id("inspector-cover")
-                    .size(px(250.0))
+                    .size(self.spx(250.0))
                     .flex_shrink_0()
                     .rounded_xl()
                     .overflow_hidden()
@@ -335,19 +456,129 @@ impl MusicAppView {
                             .child(div().text_xs().text_color(rgba(0xffffff4d)).child(spec)),
                     )
                     .child(
-                        Button::new("btn-open-detail")
-                            .small()
-                            .ghost()
-                            .icon(svg_icons::maximize())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.immersive_mode = true;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-online-match")
+                                    .small()
+                                    .ghost()
+                                    .disabled(self.is_matching_online)
+                                    .icon(svg_icons::search())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_online_for_current(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-open-detail")
+                                    .small()
+                                    .ghost()
+                                    .icon(svg_icons::maximize())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.immersive_mode = true;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
+            // Optional online match candidates picker
+            .when(!self.online_candidates.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(rgba(0xffffff0a))
+                        .border_1()
+                        .border_color(rgba(0xffffff18))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pb_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgba(0xffffffb0))
+                                        .child("选择在线匹配结果"),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-cands")
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgba(0xffffff66))
+                                        .hover(|s| s.text_color(rgb(0xffffff)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.online_candidates.clear();
+                                            cx.notify();
+                                        }))
+                                        .child("收起"),
+                                ),
+                        )
+                        .children(self.online_candidates.iter().take(5).enumerate().map(
+                            |(idx, cand)| {
+                                div()
+                                    .id(SharedString::from(format!("cand-{idx}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0xffffff14)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_online_candidate(idx, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0xffffff))
+                                                    .truncate()
+                                                    .child(cand.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(0xffffff60))
+                                                    .truncate()
+                                                    .child(cand.artist.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgba(0xffffff10))
+                                            .text_xs()
+                                            .text_color(rgba(0xffffff80))
+                                            .child(cand.source.clone()),
+                                    )
+                            },
+                        )),
+                )
+            })
             .child(
                 div()
                     .id("lyrics-scroll")
+                    .track_scroll(&self.lyrics_scroll)
+                    .on_scroll(cx.listener(|this, _, _, _| {
+                        this.last_lyric_scroll_at = Some(Instant::now());
+                    }))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -371,6 +602,8 @@ impl MusicAppView {
                                             move |this, _, _, cx| {
                                                 let _ = this.audio.seek(ts);
                                                 this.position_secs = ts;
+                                                this.last_lyric_scroll_at = None;
+                                                this.last_scrolled_lyric_idx = None;
                                                 cx.notify();
                                             },
                                         ))
@@ -413,7 +646,7 @@ impl MusicAppView {
             .unwrap_or(false);
 
         div()
-            .h(px(86.0))
+            .h(self.spx(86.0))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -426,7 +659,7 @@ impl MusicAppView {
             // Left: clickable cover (opens Song Detail view) + track summary + favorite
             .child(
                 div()
-                    .w(px(270.0))
+                    .w(self.spx(270.0))
                     .flex()
                     .items_center()
                     .gap_3()
@@ -434,7 +667,7 @@ impl MusicAppView {
                     .child(
                         div()
                             .id("dock-cover-btn")
-                            .size(px(50.0))
+                            .size(self.spx(50.0))
                             .flex_shrink_0()
                             .rounded_lg()
                             .overflow_hidden()
@@ -461,7 +694,7 @@ impl MusicAppView {
                                     ),
                                     None => d.child(
                                         svg_icons::music_note()
-                                            .size(px(20.0))
+                                            .size(self.spx(20.0))
                                             .text_color(rgba(0xffffff40)),
                                     ),
                                 }
@@ -519,7 +752,7 @@ impl MusicAppView {
             .child(
                 div()
                     .flex_1()
-                    .max_w(px(560.0))
+                    .max_w(self.spx(560.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -592,7 +825,7 @@ impl MusicAppView {
                             .gap_2p5()
                             .child(
                                 div()
-                                    .w(px(38.0))
+                                    .w(self.spx(38.0))
                                     .text_right()
                                     .text_xs()
                                     .text_color(rgba(0xffffff66))
@@ -601,7 +834,7 @@ impl MusicAppView {
                             .child(
                                 div()
                                     .flex_1()
-                                    .h(px(6.0))
+                                    .h(self.spx(6.0))
                                     .rounded_full()
                                     .overflow_hidden()
                                     .bg(rgba(0xffffff1f))
@@ -627,7 +860,7 @@ impl MusicAppView {
                             )
                             .child(
                                 div()
-                                    .w(px(38.0))
+                                    .w(self.spx(38.0))
                                     .text_xs()
                                     .text_color(rgba(0xffffff66))
                                     .child(format_time(self.duration_secs)),
@@ -637,7 +870,7 @@ impl MusicAppView {
             // Right: Detail view toggle + inspector toggle + mute + volume bar
             .child(
                 div()
-                    .w(px(270.0))
+                    .w(self.spx(270.0))
                     .flex()
                     .items_center()
                     .justify_end()
@@ -683,8 +916,8 @@ impl MusicAppView {
                     )
                     .child(
                         div()
-                            .w(px(96.0))
-                            .h(px(6.0))
+                            .w(self.spx(96.0))
+                            .h(self.spx(6.0))
                             .rounded_full()
                             .overflow_hidden()
                             .bg(rgba(0xffffff1f))

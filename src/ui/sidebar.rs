@@ -35,7 +35,7 @@ impl MusicAppView {
                         .items_center()
                         .gap_2p5()
                         .child(
-                            icon.size(px(15.0))
+                            icon.size(self.spx(15.0))
                                 .text_color(if active { rgb(accent) } else { rgba(0xffffff78) }),
                         )
                         .child(label),
@@ -51,7 +51,7 @@ impl MusicAppView {
         };
 
         div()
-            .w(px(224.0))
+            .w(self.spx(224.0))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -186,7 +186,7 @@ impl MusicAppView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.create_quick_playlist(cx);
                                     }))
-                                    .child(svg_icons::plus().size(px(13.0))),
+                                    .child(svg_icons::plus().size(self.spx(13.0))),
                             ),
                     )
                     .when(self.playlists.is_empty(), |d| {
@@ -231,7 +231,7 @@ impl MusicAppView {
                                     .items_center()
                                     .gap_2p5()
                                     .min_w_0()
-                                    .child(svg_icons::list_music().size(px(14.0)).text_color(rgba(0xffffff66)))
+                                    .child(svg_icons::list_music().size(self.spx(14.0)).text_color(rgba(0xffffff66)))
                                     .child(div().truncate().child(pl.name.clone())),
                             )
                             .child(
@@ -257,7 +257,7 @@ impl MusicAppView {
                                                 cx.stop_propagation();
                                                 this.delete_playlist(pl_id, cx);
                                             }))
-                                            .child(svg_icons::trash().size(px(12.0))),
+                                            .child(svg_icons::trash().size(self.spx(12.0))),
                                     ),
                             )
                     })),

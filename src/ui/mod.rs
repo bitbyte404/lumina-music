@@ -5,7 +5,7 @@ mod workspace;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -17,6 +17,8 @@ use crate::core::audio::AudioEngine;
 use crate::core::cd::list_cd_drives;
 use crate::core::db::Database;
 use crate::core::models::{CdDiscInfo, CdDriveInfo, LyricsResult, MusicFolder, Playlist, Track};
+use crate::core::online_meta::OnlineCandidate;
+use crate::core::tray::{apply_window_icon, hide_window, show_window, SystemTray, TrayAction};
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum SidebarNav {
@@ -142,12 +144,17 @@ pub mod svg_icons {
     pub fn trash() -> Icon {
         Icon::empty().data(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>"##)
     }
+
+    pub fn search() -> Icon {
+        Icon::empty().data(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>"##)
+    }
 }
 
 pub struct MusicAppView {
     pub(crate) db: Arc<Database>,
     pub(crate) audio: Arc<AudioEngine>,
     pub(crate) covers_dir: PathBuf,
+    pub(crate) lyrics_dir: PathBuf,
 
     pub(crate) tracks: Vec<Track>,
     pub(crate) recent_tracks: Vec<Track>,
@@ -158,7 +165,11 @@ pub struct MusicAppView {
     pub(crate) cd_disc: Option<CdDiscInfo>,
     pub(crate) cd_error: Option<String>,
     pub(crate) is_scanning: bool,
+    pub(crate) is_matching_online: bool,
+    pub(crate) online_candidates: Vec<OnlineCandidate>,
     pub(crate) status_msg: Option<String>,
+    last_status_msg: Option<String>,
+    status_msg_at: Option<Instant>,
 
     pub(crate) nav: SidebarNav,
     pub(crate) tab: MainTab,
@@ -178,8 +189,28 @@ pub struct MusicAppView {
     pub(crate) shuffle: bool,
     pub(crate) repeat_mode: RepeatMode,
     pub(crate) lyrics: Option<LyricsResult>,
+    pub(crate) lyrics_scroll: ScrollHandle,
+    pub(crate) immersive_lyrics_scroll: ScrollHandle,
+    pub(crate) last_scrolled_lyric_idx: Option<usize>,
+    pub(crate) last_lyric_scroll_at: Option<Instant>,
+    pub(crate) last_observed_lyric_offset: Option<Pixels>,
+    pub(crate) last_lyric_scroll_immersive: bool,
+    pub(crate) ui_scale: f32,
 
+    _tray: Option<SystemTray>,
+    window_hwnd: isize,
     _progress_task: Task<()>,
+}
+
+fn extract_hwnd(window: &Window) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    HasWindowHandle::window_handle(window)
+        .ok()
+        .and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 impl MusicAppView {
@@ -187,7 +218,8 @@ impl MusicAppView {
         db: Arc<Database>,
         audio: Arc<AudioEngine>,
         covers_dir: PathBuf,
-        _window: &mut Window,
+        lyrics_dir: PathBuf,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let tracks = db.list_tracks().unwrap_or_default();
@@ -195,16 +227,50 @@ impl MusicAppView {
         let playlists = db.list_playlists().unwrap_or_default();
         let folders = db.list_folders().unwrap_or_default();
         let cd_drives = list_cd_drives();
+        let ui_scale = db
+            .get_setting("ui_scale")
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|v| v.clamp(0.8, 1.8))
+            .unwrap_or(1.0);
+        window.set_rem_size(px(16.0 * ui_scale));
+
+        let window_hwnd = extract_hwnd(window);
+        apply_window_icon(window_hwnd);
+        let tray = SystemTray::init().ok();
+
+        // Intercept window close button -> hide to system tray and keep background playback alive
+        if tray.is_some() && window_hwnd != 0 {
+            window.on_window_should_close(cx, move |_, _| {
+                hide_window(window_hwnd);
+                false
+            });
+        }
 
         let progress_task = cx.spawn(async move |this, cx| {
             let mut tick_count: u32 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(200))
+                    .timer(Duration::from_millis(150))
                     .await;
                 tick_count = tick_count.wrapping_add(1);
-                let check_cd = tick_count % 25 == 0;
+                let check_cd = tick_count % 33 == 0;
                 let Ok(_) = this.update(cx, |view, cx| {
+                    // Process system tray clicks & context menu actions
+                    if let Some(ref tray) = view._tray {
+                        for action in tray.poll_actions() {
+                            match action {
+                                TrayAction::Show => show_window(view.window_hwnd),
+                                TrayAction::TogglePlay => view.toggle_play_pause(cx),
+                                TrayAction::Prev => view.play_prev(cx),
+                                TrayAction::Next => view.play_next(false, cx),
+                                TrayAction::Quit => {
+                                    let _ = view.audio.stop();
+                                    std::process::exit(0);
+                                }
+                            }
+                        }
+                    }
+
                     let snap = view.audio.snapshot();
                     let changed = (view.position_secs - snap.position_secs).abs() > 0.05
                         || view.is_playing != snap.is_playing
@@ -217,6 +283,24 @@ impl MusicAppView {
                     if snap.ended {
                         view.play_next(true, cx);
                     }
+                    let scrolled = view.sync_lyric_scroll();
+                    let mut status_cleared = false;
+                    if view.status_msg != view.last_status_msg {
+                        view.last_status_msg = view.status_msg.clone();
+                        view.status_msg_at = view.status_msg.as_ref().map(|_| Instant::now());
+                    } else if view.status_msg.is_some()
+                        && !view.is_scanning
+                        && !view.is_matching_online
+                    {
+                        if let Some(at) = view.status_msg_at {
+                            if at.elapsed() >= Duration::from_secs(4) {
+                                view.status_msg = None;
+                                view.last_status_msg = None;
+                                view.status_msg_at = None;
+                                status_cleared = true;
+                            }
+                        }
+                    }
                     if check_cd {
                         let drives = list_cd_drives();
                         if drives.len() != view.cd_drives.len() {
@@ -227,7 +311,7 @@ impl MusicAppView {
                             cx.notify();
                         }
                     }
-                    if changed {
+                    if changed || scrolled || status_cleared {
                         cx.notify();
                     }
                 }) else {
@@ -240,6 +324,7 @@ impl MusicAppView {
             db,
             audio,
             covers_dir,
+            lyrics_dir,
             tracks,
             recent_tracks,
             playlists,
@@ -249,7 +334,11 @@ impl MusicAppView {
             cd_disc: None,
             cd_error: None,
             is_scanning: false,
+            is_matching_online: false,
+            online_candidates: Vec::new(),
             status_msg: None,
+            last_status_msg: None,
+            status_msg_at: None,
             nav: SidebarNav::All,
             tab: MainTab::Tracks,
             selected_album: None,
@@ -267,13 +356,42 @@ impl MusicAppView {
             shuffle: false,
             repeat_mode: RepeatMode::All,
             lyrics: None,
+            lyrics_scroll: ScrollHandle::new(),
+            immersive_lyrics_scroll: ScrollHandle::new(),
+            last_scrolled_lyric_idx: None,
+            last_lyric_scroll_at: None,
+            last_observed_lyric_offset: None,
+            last_lyric_scroll_immersive: false,
+            ui_scale,
+            _tray: tray,
+            window_hwnd,
             _progress_task: progress_task,
         }
+    }
+
+    #[inline]
+    pub(crate) fn spx(&self, v: f32) -> Pixels {
+        px(v * self.ui_scale)
+    }
+
+    pub(crate) fn set_ui_scale(&mut self, next: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = ((next * 10.0).round() / 10.0).clamp(0.8, 1.8);
+        if (clamped - self.ui_scale).abs() < 0.001 {
+            return;
+        }
+        self.ui_scale = clamped;
+        window.set_rem_size(px(16.0 * clamped));
+        let _ = self.db.set_setting("ui_scale", &format!("{clamped:.2}"));
+        let pct = (clamped * 100.0).round() as i32;
+        self.status_msg = Some(format!("界面缩放 {pct}%"));
+        cx.notify();
     }
 }
 
 impl Render for MusicAppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16.0 * self.ui_scale));
+        let scale_pct = (self.ui_scale * 100.0).round() as i32;
         let primary = self
             .current_track
             .as_ref()
@@ -310,10 +428,20 @@ impl Render for MusicAppView {
                 linear_color_stop(rgb(deep), 0.48),
             ))
             .text_color(rgb(0xf4f4f5))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.modifiers.control {
+                    match ev.keystroke.key.as_str() {
+                        "=" | "+" => this.set_ui_scale(this.ui_scale + 0.1, window, cx),
+                        "-" | "_" => this.set_ui_scale(this.ui_scale - 0.1, window, cx),
+                        "0" => this.set_ui_scale(1.0, window, cx),
+                        _ => {}
+                    }
+                }
+            }))
             // Topbar
             .child(
                 div()
-                    .h(px(54.0))
+                    .h(self.spx(54.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -327,7 +455,7 @@ impl Render for MusicAppView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(svg_icons::disc().size(px(17.0)).text_color(rgba(0xffffffd8)))
+                            .child(svg_icons::disc().size(self.spx(17.0)).text_color(rgba(0xffffffd8)))
                             .child(
                                 div()
                                     .text_sm()
@@ -393,6 +521,69 @@ impl Render for MusicAppView {
                             .items_center()
                             .gap_2()
                             .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_lg()
+                                    .bg(rgba(0xffffff0a))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff12))
+                                    .child(
+                                        div()
+                                            .id("scale-down")
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgba(0xffffff99))
+                                            .hover(|s| {
+                                                s.bg(rgba(0xffffff16)).text_color(rgb(0xffffff))
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_ui_scale(this.ui_scale - 0.1, window, cx);
+                                            }))
+                                            .child("−"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("scale-reset")
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgba(0xffffffc8))
+                                            .hover(|s| {
+                                                s.bg(rgba(0xffffff16)).text_color(rgb(0xffffff))
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_ui_scale(1.0, window, cx);
+                                            }))
+                                            .child(format!("{scale_pct}%")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("scale-up")
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgba(0xffffff99))
+                                            .hover(|s| {
+                                                s.bg(rgba(0xffffff16)).text_color(rgb(0xffffff))
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_ui_scale(this.ui_scale + 0.1, window, cx);
+                                            }))
+                                            .child("+"),
+                                    ),
+                            )
+                            .child(
                                 Button::new("btn-import")
                                     .small()
                                     .disabled(self.is_scanning)
@@ -404,7 +595,8 @@ impl Render for MusicAppView {
             )
             // Body: either Immersive Song Detail view OR 3-column workspace
             .child(if self.immersive_mode && self.current_track.is_some() {
-                self.render_immersive_detail(cx).into_any_element()
+                self.render_immersive_detail(window.viewport_size(), cx)
+                    .into_any_element()
             } else {
                 div()
                     .flex_1()

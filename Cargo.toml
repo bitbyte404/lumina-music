@@ -17,14 +17,19 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 rodio = { version = "0.20", features = ["symphonia-all"] }
 rfd = "0.15"
 dirs = "6"
+raw-window-handle = "0.6"
 sha2 = "0.10"
 sha1 = "0.10"
 base64 = "0.22"
 ureq = { version = "2", features = ["json"] }
 hex = "0.4"
 
+# Fast incremental dev builds (less PDB disk I/O)
+[profile.dev]
+debug = "line-tables-only"
+
+# ThinLTO gives ~4-5x faster release builds than full LTO with nearly identical size/speed
 [profile.release]
-codegen-units = 1
-lto = true
+lto = "thin"
 opt-level = 3
 strip = true

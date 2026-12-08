@@ -127,6 +127,11 @@ impl Database {
                 tracks_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("Failed to initialize schema: {e}"))?;
@@ -245,6 +250,22 @@ impl Database {
         conn.execute(
             "UPDATE tracks SET last_played_at = ?1 WHERE id = ?2",
             params![now_ts(), track_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_track_cover(
+        &self,
+        track_id: i64,
+        cover_path: &str,
+        palette: &[String; 3],
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let palette_json = serde_json::to_string(palette).unwrap_or_default();
+        conn.execute(
+            "UPDATE tracks SET cover_path = ?1, palette_json = ?2 WHERE id = ?3",
+            params![cover_path, palette_json, track_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -475,6 +496,45 @@ impl Database {
                 tracks_json,
                 now_ts()
             ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_cd_cache_cover(
+        &self,
+        disc_id: &str,
+        cover_path: &str,
+        palette: &[String; 3],
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let palette_json = serde_json::to_string(palette).unwrap_or_default();
+        conn.execute(
+            "UPDATE cd_cache SET cover_path = ?1, palette_json = ?2, updated_at = ?3 WHERE disc_id = ?4",
+            params![cover_path, palette_json, now_ts(), disc_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
         )
         .map_err(|e| e.to_string())?;
         Ok(())

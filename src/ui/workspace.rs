@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
@@ -72,13 +73,16 @@ impl MusicAppView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .min_w_0()
                             .when(
                                 self.selected_album.is_some() || self.selected_artist.is_some(),
                                 |d| {
@@ -112,12 +116,37 @@ impl MusicAppView {
                     )
                     .when(!tracks.is_empty(), |d| {
                         d.child(
-                            Button::new("play-all")
-                                .small()
-                                .label("播放全部")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.play_from_list(tracks_for_play_all.clone(), 0, cx);
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("batch-match-tracks")
+                                        .small()
+                                        .ghost()
+                                        .disabled(self.is_matching_online)
+                                        .icon(svg_icons::search())
+                                        .label(if self.is_matching_online {
+                                            "匹配中…"
+                                        } else {
+                                            "批量匹配"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.batch_enrich_visible_tracks(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("play-all")
+                                        .small()
+                                        .label("播放全部")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.play_from_list(
+                                                tracks_for_play_all.clone(),
+                                                0,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                         )
                     }),
             )
@@ -151,7 +180,9 @@ impl MusicAppView {
             .border_color(rgba(0xffffff14))
             .child(
                 div()
+                    .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_3()
@@ -160,9 +191,10 @@ impl MusicAppView {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .size(px(56.0))
+                                    .size(self.spx(56.0))
                                     .flex_shrink_0()
                                     .rounded_lg()
                                     .overflow_hidden()
@@ -180,7 +212,7 @@ impl MusicAppView {
                                         ),
                                         None => d.child(
                                             svg_icons::disc()
-                                                .size(px(26.0))
+                                                .size(self.spx(26.0))
                                                 .text_color(rgba(0xffffff55)),
                                         ),
                                     }),
@@ -189,12 +221,14 @@ impl MusicAppView {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .min_w_0()
                                     .gap_1()
                                     .child(
                                         div()
                                             .text_lg()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(0xffffff))
+                                            .truncate()
                                             .child(
                                                 self.cd_disc
                                                     .as_ref()
@@ -208,6 +242,7 @@ impl MusicAppView {
                                         div()
                                             .text_xs()
                                             .text_color(rgba(0xffffff75))
+                                            .truncate()
                                             .child(
                                                 self.cd_disc
                                                     .as_ref()
@@ -227,10 +262,26 @@ impl MusicAppView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .when(!tracks.is_empty(), |d| {
                                 d.child(
+                                    Button::new("cd-batch-match")
+                                        .small()
+                                        .ghost()
+                                        .disabled(self.is_matching_online)
+                                        .icon(svg_icons::search())
+                                        .label(if self.is_matching_online {
+                                            "匹配中…"
+                                        } else {
+                                            "批量匹配"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.batch_enrich_visible_tracks(cx);
+                                        })),
+                                )
+                                .child(
                                     Button::new("cd-play-all")
                                         .small()
                                         .icon(svg_icons::play())
@@ -309,7 +360,7 @@ impl MusicAppView {
                                 let album_click = album.clone();
                                 div()
                                     .id(SharedString::from(format!("alb-{album}")))
-                                    .w(px(176.0))
+                                    .w(self.spx(176.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .flex_col()
@@ -329,7 +380,7 @@ impl MusicAppView {
                                     }))
                                     .child(
                                         div()
-                                            .size(px(154.0))
+                                            .size(self.spx(154.0))
                                             .rounded_lg()
                                             .overflow_hidden()
                                             .bg(rgb(0x1b1b20))
@@ -344,7 +395,7 @@ impl MusicAppView {
                                                 ),
                                                 None => d.child(
                                                     svg_icons::disc()
-                                                        .size(px(36.0))
+                                                        .size(self.spx(36.0))
                                                         .text_color(rgba(0xffffff38)),
                                                 ),
                                             }),
@@ -560,7 +611,7 @@ impl MusicAppView {
                     }))
                     .child(
                         div()
-                            .size(px(38.0))
+                            .size(self.spx(38.0))
                             .flex_shrink_0()
                             .rounded_md()
                             .overflow_hidden()
@@ -634,7 +685,7 @@ impl MusicAppView {
                                             cx.stop_propagation();
                                             this.toggle_favorite(tid, cx);
                                         }))
-                                        .child(svg_icons::heart(is_fav).size(px(14.0))),
+                                        .child(svg_icons::heart(is_fav).size(self.spx(14.0))),
                                 )
                                 .when(in_playlist, |el| {
                                     el.child(
@@ -648,7 +699,7 @@ impl MusicAppView {
                                                 cx.stop_propagation();
                                                 this.remove_from_current_playlist(tid, cx);
                                             }))
-                                            .child(svg_icons::trash().size(px(13.0))),
+                                            .child(svg_icons::trash().size(self.spx(13.0))),
                                     )
                                 })
                                 .when(!in_playlist && has_playlists, |el| {
@@ -663,14 +714,14 @@ impl MusicAppView {
                                                 cx.stop_propagation();
                                                 this.add_to_first_playlist(tid, cx);
                                             }))
-                                            .child(svg_icons::plus().size(px(13.0))),
+                                            .child(svg_icons::plus().size(self.spx(13.0))),
                                     )
                                 }),
                         )
                     })
                     .child(
                         div()
-                            .w(px(44.0))
+                            .w(self.spx(44.0))
                             .text_right()
                             .text_xs()
                             .text_color(rgba(0xffffff66))

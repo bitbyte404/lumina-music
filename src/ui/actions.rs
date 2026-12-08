@@ -5,6 +5,10 @@ use gpui_kit::*;
 use crate::core::cd::{eject_cd_drive, list_cd_drives, load_cd_disc};
 use crate::core::lyrics::load_lyrics_for_track;
 use crate::core::models::{Track, TrackSource};
+use crate::core::online_meta::{
+    apply_candidate, auto_enrich_track, load_cached_online_lyrics, search_online_candidates,
+    EnrichResult,
+};
 use crate::core::scanner::scan_folder;
 use crate::ui::{parse_hex_color, MusicAppView, RepeatMode, SidebarNav};
 
@@ -117,17 +121,299 @@ impl MusicAppView {
         let _ = self
             .audio
             .play(track.id, track.source.clone(), track.duration_secs);
-        self.lyrics = match &track.source {
-            TrackSource::LocalFile { path } => Some(load_lyrics_for_track(path)),
-            TrackSource::AudioCd { .. } => None,
+        let local_lyrics = match &track.source {
+            TrackSource::LocalFile { path } => {
+                let res = load_lyrics_for_track(path);
+                if !res.lines.is_empty() {
+                    Some(res)
+                } else {
+                    load_cached_online_lyrics(&self.lyrics_dir, &track.path)
+                }
+            }
+            TrackSource::AudioCd { .. } => load_cached_online_lyrics(&self.lyrics_dir, &track.path),
         };
+        let need_cover = track.cover_path.is_none();
+        let need_lyrics = local_lyrics.as_ref().map(|l| l.lines.is_empty()).unwrap_or(true);
+
+        self.lyrics = local_lyrics;
+        self.last_scrolled_lyric_idx = None;
+        self.last_lyric_scroll_at = None;
+        self.last_observed_lyric_offset = None;
+        self.online_candidates.clear();
         self.queue = list;
         self.current_index = Some(index);
         self.duration_secs = track.duration_secs;
         self.position_secs = 0.0;
         self.is_playing = true;
-        self.current_track = Some(track);
+        self.current_track = Some(track.clone());
         cx.notify();
+
+        // Automatically enrich missing cover or lyrics in the background (no login required)
+        if need_cover || need_lyrics {
+            self.spawn_auto_enrich(track, need_cover, need_lyrics, cx);
+        }
+    }
+
+    fn apply_enrichment_to_state(&mut self, track_id: i64, res: EnrichResult) {
+        if let (Some(cp), Some(pal)) = (&res.cover_path, &res.palette) {
+            if track_id > 0 {
+                let _ = self.db.update_track_cover(track_id, cp, pal);
+            }
+            for list in [
+                &mut self.tracks,
+                &mut self.recent_tracks,
+                &mut self.playlist_tracks,
+                &mut self.queue,
+            ] {
+                for t in list.iter_mut() {
+                    if t.id == track_id {
+                        t.cover_path = Some(cp.clone());
+                        t.palette = pal.clone();
+                    }
+                }
+            }
+            if let Some(ref mut cur) = self.current_track {
+                if cur.id == track_id {
+                    cur.cover_path = Some(cp.clone());
+                    cur.palette = pal.clone();
+                }
+            }
+            // Also update Audio CD album header, all CD tracks on this disc, and SQLite cd_cache
+            if track_id < 0 {
+                if let Some(ref mut disc) = self.cd_disc {
+                    if disc.cover_path.is_none() || disc.tracks.iter().any(|t| t.id == track_id) {
+                        disc.cover_path = Some(cp.clone());
+                        disc.palette = pal.clone();
+                        for t in &mut disc.tracks {
+                            if t.id == track_id || t.cover_path.is_none() {
+                                t.cover_path = Some(cp.clone());
+                                t.palette = pal.clone();
+                            }
+                        }
+                        let _ = self.db.update_cd_cache_cover(&disc.disc_id, cp, pal);
+                    }
+                }
+            }
+        }
+        if let Some(lyrics) = res.lyrics {
+            if self.current_track.as_ref().map(|t| t.id) == Some(track_id) {
+                self.lyrics = Some(lyrics);
+            }
+        }
+        if !res.source_label.is_empty() {
+            self.status_msg = Some(format!("已通过{}补全歌词/封面", res.source_label));
+        }
+    }
+
+    fn spawn_auto_enrich(
+        &mut self,
+        track: Track,
+        need_cover: bool,
+        need_lyrics: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let covers_dir = self.covers_dir.clone();
+        let lyrics_dir = self.lyrics_dir.clone();
+        let track_id = track.id;
+        let title = track.title;
+        let artist = track.artist;
+        let dur = track.duration_secs;
+        let track_key = track.path;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    auto_enrich_track(
+                        &title,
+                        &artist,
+                        dur,
+                        &track_key,
+                        need_cover,
+                        need_lyrics,
+                        &covers_dir,
+                        &lyrics_dir,
+                    )
+                })
+                .await;
+
+            if let Some(res) = result {
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_enrichment_to_state(track_id, res);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn search_online_for_current(&mut self, cx: &mut Context<Self>) {
+        let Some(ref track) = self.current_track else {
+            return;
+        };
+        if self.is_matching_online {
+            return;
+        }
+        self.is_matching_online = true;
+        self.online_candidates.clear();
+        self.status_msg = Some(format!("正在搜索「{}」的在线歌词与封面…", track.title));
+        cx.notify();
+
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let dur = track.duration_secs;
+        cx.spawn(async move |this, cx| {
+            let candidates = cx
+                .background_executor()
+                .spawn(async move { search_online_candidates(&title, &artist, dur) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_matching_online = false;
+                if candidates.is_empty() {
+                    view.status_msg = Some("未搜索到匹配的在线歌词/封面".to_string());
+                } else {
+                    view.status_msg = Some(format!("找到 {} 个候选，点击即可应用", candidates.len()));
+                    view.online_candidates = candidates;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_online_candidate(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(cand) = self.online_candidates.get(index).cloned() else {
+            return;
+        };
+        let Some(ref track) = self.current_track else {
+            return;
+        };
+        self.is_matching_online = true;
+        self.status_msg = Some(format!("正在下载「{}」的歌词与封面…", cand.title));
+        cx.notify();
+
+        let track_id = track.id;
+        let track_key = track.path.clone();
+        let covers_dir = self.covers_dir.clone();
+        let lyrics_dir = self.lyrics_dir.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    apply_candidate(&cand, &track_key, true, &covers_dir, &lyrics_dir)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_matching_online = false;
+                view.online_candidates.clear();
+                view.apply_enrichment_to_state(track_id, res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn batch_enrich_visible_tracks(&mut self, cx: &mut Context<Self>) {
+        if self.is_matching_online {
+            return;
+        }
+        let tracks = self.visible_tracks();
+        if tracks.is_empty() {
+            return;
+        }
+
+        let lyrics_dir = self.lyrics_dir.clone();
+        let pending: Vec<(Track, bool, bool)> = tracks
+            .into_iter()
+            .filter_map(|t| {
+                let need_cover = t.cover_path.is_none();
+                let has_local_lrc = match &t.source {
+                    TrackSource::LocalFile { path } => {
+                        !load_lyrics_for_track(path).lines.is_empty()
+                            || load_cached_online_lyrics(&lyrics_dir, &t.path).is_some()
+                    }
+                    TrackSource::AudioCd { .. } => {
+                        load_cached_online_lyrics(&lyrics_dir, &t.path).is_some()
+                    }
+                };
+                let need_lyrics = !has_local_lrc;
+                if need_cover || need_lyrics {
+                    Some((t, need_cover, need_lyrics))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if pending.is_empty() {
+            self.status_msg = Some("当前列表所有曲目均已有封面与歌词".to_string());
+            cx.notify();
+            return;
+        }
+
+        let total = pending.len();
+        self.is_matching_online = true;
+        self.status_msg = Some(format!("批量匹配中 (0/{total})…"));
+        cx.notify();
+
+        let covers_dir = self.covers_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let mut matched_count = 0usize;
+            for (idx, (track, need_cover, need_lyrics)) in pending.into_iter().enumerate() {
+                let c_dir = covers_dir.clone();
+                let l_dir = lyrics_dir.clone();
+                let tid = track.id;
+                let title = track.title.clone();
+                let artist = track.artist.clone();
+                let dur = track.duration_secs;
+                let key = track.path.clone();
+
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        auto_enrich_track(
+                            &title,
+                            &artist,
+                            dur,
+                            &key,
+                            need_cover,
+                            need_lyrics,
+                            &c_dir,
+                            &l_dir,
+                        )
+                    })
+                    .await;
+
+                if res.is_some() {
+                    matched_count += 1;
+                }
+
+                let done = idx + 1;
+                let alive = this.update(cx, |view, cx| {
+                    if let Some(r) = res {
+                        view.apply_enrichment_to_state(tid, r);
+                    }
+                    view.status_msg = Some(format!("批量匹配中 ({done}/{total})…"));
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+            }
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_matching_online = false;
+                view.status_msg = Some(format!(
+                    "批量匹配完成：已补全 {matched_count}/{total} 首"
+                ));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
